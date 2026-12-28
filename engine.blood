@@ -1,0 +1,245 @@
+/// The decoder itself, run one layer at a time: each layer's file is mapped, used and unmapped, so
+/// memory holds one layer plus the attention cache however large the model is.
+namespace airllm
+
+@derive(Copy)
+pub struct EngineOptions {
+    /// Reads the next layer from disk while this one runs.
+    pub prefetch: bool = true
+}
+
+/// Attention keys and values of every position so far: `[position][head][dimension]`.
+priv struct LayerCache { keys: Vec<f32>, values: Vec<f32> }
+
+/// Where the time went, in nanoseconds.
+@derive(Copy)
+pub struct Profile {
+    pub open: u64 = 0
+    pub embed: u64 = 0
+    pub attention: u64 = 0
+    pub mlp: u64 = 0
+    pub head: u64 = 0
+    pub mapped: u64 = 0
+}
+
+pub struct Engine {
+    pub config: Config
+    priv shards: str
+    priv options: EngineOptions
+    priv cache: Vec<LayerCache>
+    /// Positions already in the cache.
+    pub length: u64
+    pub profile: Profile
+}
+
+pub fn Engine.new(move config: Config, shards: str, options: EngineOptions) -> Engine {
+    let cache: Vec<LayerCache> = [LayerCache { keys: [], values: [] } for _i in 0..config.layers]
+    Engine { config: move config, shards: shards.clone(), options, cache: move cache, length: 0, profile: Profile {} }
+}
+
+/// Forgets every position, so the next `forward` starts a new sequence.
+pub fn Engine.reset(mut e: Engine) {
+    for c in mut e.cache {
+        c.keys.clear()
+        c.values.clear()
+    }
+    e.length = 0
+}
+
+/// Feeds `ids` after what came before and returns the scores over the vocabulary: for the last
+/// position, or for every one when `all` is set. A failure part-way leaves the engine empty.
+pub fn Engine.forward(mut e: Engine, ids: [u32], all: bool) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel }
+{
+    let scores = try { run(mut e, ids, all)? } catch {
+        err => {
+            e.reset()
+            fail err
+        },
+    }
+    e.length += ids.len()
+    scores
+}
+
+priv fn run(mut e: Engine, ids: [u32], all: bool) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel }
+{
+    if ids.len() == 0 { fail BadModel { why: "there are no tokens to run" } }
+    if e.length + ids.len() > e.config.max_positions {
+        fail BadModel { why: "the model reads at most ${e.config.max_positions} tokens" }
+    }
+    for id in ids { if id.to_u64() >= e.config.vocab { fail BadModel { why: "token $id is outside the vocabulary" } } }
+    let start = std.perf.now_ns()
+    let embed = e.open(EMBED)?
+    let first = try embed_rows(embed, e.config, ids)
+    TensorFile.close(move embed)
+    let x = first?
+    e.profile.embed += std.perf.now_ns() - start
+
+    for i in 0..e.config.layers {
+        let f = e.open(layer_name(i))?
+        e.read_ahead(i + 1)
+        let done = try layer(mut e, f, i, mut x)
+        TensorFile.close(move f)
+        done?
+    }
+
+    let start_head = std.perf.now_ns()
+    let f = e.open(NORM)?
+    let normed = try norm_in(f, "$NORM.weight", e.config.hidden, e.config.norm_eps, mut x)
+    TensorFile.close(move f)
+    normed?
+    let head = e.open(if e.config.tied { EMBED } else { HEAD })?
+    let from = if all { 0 } else { x.len() - e.config.hidden }
+    let scores = try project_out(head, e.config, x[from..])
+    TensorFile.close(move head)
+    e.profile.head += std.perf.now_ns() - start_head
+    scores?
+}
+
+priv fn Engine.open(mut e: Engine, module: str) -> TensorFile needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let start = std.perf.now_ns()
+    let f = TensorFile.open(shard_path(e.shards, module))?
+    e.profile.open += std.perf.now_ns() - start
+    e.profile.mapped += f.size()
+    f
+}
+
+priv fn Engine.read_ahead(e: Engine, i: u64) needs { std.sys.Fs } {
+    if !e.options.prefetch || i >= e.config.layers { return }
+    // The read carries on after the mapping goes: it fills the system's file cache. A file that
+    // cannot be opened is reported when its own layer runs.
+    let next: Option<TensorFile> = try TensorFile.open(shard_path(e.shards, layer_name(i)))
+    let .Some(f) = move next else { return }
+    let _ = f.prefetch()
+    TensorFile.close(move f)
+}
+
+/// The weight `name`, which must be `rows` by `cols`.
+priv fn weight(f: TensorFile, name: str, rows: u64, cols: u64) -> Matrix fails { BadModel } {
+    let m = f.need(name)?
+    if m.rows != rows || m.cols != cols {
+        fail BadModel { why: "$name is ${m.rows}x${m.cols}, but config.json makes it ${rows}x$cols" }
+    }
+    m
+}
+
+/// A 1-D tensor of `n` values, or nothing when the file lacks it.
+priv fn vector(f: TensorFile, name: str, n: u64) -> Vec<f32> fails { BadModel } {
+    let .Some(m) = f.matrix(name)? else { return [] }
+    if m.rows != 1 || m.cols != n { fail BadModel { why: "$name has the wrong size" } }
+    let out = Vec.filled<f32>(n, 0.0)
+    m.read(0, mut out.view_of_mut())
+    out
+}
+
+priv fn embed_rows(f: TensorFile, c: Config, ids: [u32]) -> Vec<f32> fails { BadModel } {
+    let m = weight(f, "$EMBED.weight", c.vocab, c.hidden)?
+    let out = Vec.filled<f32>(ids.len() * c.hidden, 0.0)
+    for i in 0..ids.len() { m.read(ids[i].to_u64() * c.hidden, mut out.slice_mut(i * c.hidden, (i + 1) * c.hidden)) }
+    out
+}
+
+priv fn norm_in(f: TensorFile, name: str, n: u64, eps: f32, mut x: Vec<f32>) fails { BadModel } {
+    let w = vector(f, name, n)?
+    if w.len() == 0 { fail BadModel { why: "the checkpoint has no tensor named $name" } }
+    rms_norm(mut x.view_of_mut(), w, eps)
+}
+
+priv fn project_out(f: TensorFile, c: Config, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadModel } {
+    let name = if c.tied { EMBED } else { HEAD }
+    matmul(weight(f, "$name.weight", c.vocab, c.hidden)?, x, vector(f, "$name.bias", c.vocab)?)
+}
+
+/// Runs layer `i` over `x`, one row for each new position, adding to its cache.
+priv fn layer(mut e: Engine, f: TensorFile, i: u64, mut x: Vec<f32>) needs { std.tasks.Tasks } fails { BadModel } {
+    let start = std.perf.now_ns()
+    let name = layer_name(i)
+    let h = x.clone()
+    norm_in(f, "$name.input_layernorm.weight", e.config.hidden, e.config.norm_eps, mut h)?
+    let attended = attention(f, "$name.self_attn", e.config, e.config.window[i], e.length, mut e.cache[i], h)?
+    add_scaled(mut x.view_of_mut(), 1.0, attended)
+    let middle = std.perf.now_ns()
+    e.profile.attention += middle - start
+
+    let g = x.clone()
+    norm_in(f, "$name.post_attention_layernorm.weight", e.config.hidden, e.config.norm_eps, mut g)?
+    let fed = feed_forward(f, "$name.mlp", e.config, g)?
+    add_scaled(mut x.view_of_mut(), 1.0, fed)
+    e.profile.mlp += std.perf.now_ns() - middle
+}
+
+priv fn project(f: TensorFile, name: str, x: [f32], rows: u64, cols: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { BadModel } {
+    matmul(weight(f, "$name.weight", rows, cols)?, x, vector(f, "$name.bias", rows)?)
+}
+
+/// SwiGLU: `down(silu(gate(x)) * up(x))`.
+priv fn feed_forward(f: TensorFile, name: str, c: Config, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadModel } {
+    let gate = project(f, "$name.gate_proj", x, c.intermediate, c.hidden)?
+    let up = project(f, "$name.up_proj", x, c.intermediate, c.hidden)?
+    std.tasks.par_for_chunks_mut(mut gate.view_of_mut(), 4096) { piece, mut g =>
+        for k in 0..g.len() { g[k] = g[k] / (1.0 + (-g[k]).exp()) * up[piece * 4096 + k] }
+    }
+    project(f, "$name.down_proj", gate, c.hidden, c.intermediate)?
+}
+
+/// Turns each head's vector by its position: `[position][head][dimension]`, from position `from` on.
+priv fn rotate(mut x: [f32], heads: u64, dim: u64, inv_freq: [f32], from: u64) {
+    let half = dim / 2
+    let cos = Vec.filled<f32>(half, 0.0)
+    let sin = Vec.filled<f32>(half, 0.0)
+    for p in 0..x.len() / (heads * dim) {
+        for k in 0..half {
+            let angle = ((from + p).to_f32() * inv_freq[k]).to_f64()
+            cos[k] = angle.cos().to_f32()
+            sin[k] = angle.sin().to_f32()
+        }
+        for h in 0..heads {
+            let at = (p * heads + h) * dim
+            for k in 0..half {
+                let a = x[at + k]
+                let b = x[at + half + k]
+                x[at + k] = a * cos[k] - b * sin[k]
+                x[at + half + k] = b * cos[k] + a * sin[k]
+            }
+        }
+    }
+}
+
+priv fn attention(
+    f: TensorFile, name: str, c: Config, window: Option<u64>, from: u64, mut cache: LayerCache, x: [f32],
+) -> Vec<f32> needs { std.tasks.Tasks } fails { BadModel } {
+    let dim = c.head_dim
+    let q = project(f, "$name.q_proj", x, c.heads * dim, c.hidden)?
+    let k = project(f, "$name.k_proj", x, c.kv_heads * dim, c.hidden)?
+    let v = project(f, "$name.v_proj", x, c.kv_heads * dim, c.hidden)?
+    // Qwen3 normalizes each head's queries and keys.
+    let q_norm = vector(f, "$name.q_norm.weight", dim)?
+    let k_norm = vector(f, "$name.k_norm.weight", dim)?
+    if q_norm.len() > 0 { rms_norm(mut q.view_of_mut(), q_norm, c.norm_eps) }
+    if k_norm.len() > 0 { rms_norm(mut k.view_of_mut(), k_norm, c.norm_eps) }
+    rotate(mut q.view_of_mut(), c.heads, dim, c.inv_freq, from)
+    rotate(mut k.view_of_mut(), c.kv_heads, dim, c.inv_freq, from)
+    cache.keys.append_copy(k)
+    cache.values.append_copy(v)
+
+    let keys = cache.keys.view_of()
+    let values = cache.values.view_of()
+    let stride = c.kv_heads * dim
+    let shared = c.heads / c.kv_heads
+    let scale = 1.0 / dim.to_f32().sqrt()
+    let out = Vec.filled<f32>(q.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), dim) { i, mut sum =>
+        let last = from + i / c.heads
+        let head = i % c.heads / shared * dim
+        let first = if window is .Some(w) && last + 1 > w { last + 1 - w } else { 0 }
+        let query = q[i * dim..(i + 1) * dim]
+        let scores = Vec.filled<f32>(last + 1 - first, 0.0)
+        for p in first..last + 1 { scores[p - first] = dot(query, keys[p * stride + head..p * stride + head + dim]) * scale }
+        softmax(mut scores.view_of_mut())
+        for p in first..last + 1 { add_scaled(mut sum, scores[p - first], values[p * stride + head..p * stride + head + dim]) }
+    }
+    project(f, "$name.o_proj", out, c.hidden, c.heads * dim)?
+}

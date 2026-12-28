@@ -1,0 +1,256 @@
+/// `airllm`: runs large language models in little memory, one layer at a time.
+namespace airllm
+
+priv const NAME: str = "airllm"
+priv const VERSION: str = "airllm 0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "airllm", about: "Run large language models in little memory, one layer at a time")
+priv enum Cli {
+    @cli.Command(help: "answer a prompt")
+    Generate {
+        @cli.Command(positional: true, value_name: "MODEL", help: "directory of a Hugging Face checkpoint") model: str
+        @cli.Command(short: "p", value_name: "TEXT", help: "the prompt") prompt: Option<str>
+        @cli.Command(value_name: "PATH", help: "read the prompt from a file") prompt_file: Option<str>
+        @cli.Command(value_name: "IDS", help: "comma-separated token ids in place of a prompt") ids: Option<str>
+        @cli.Command(help: "wrap the prompt as a user's chat message (ChatML models)") chat: bool
+        @cli.Command(value_name: "TEXT", help: "system message for --chat") system: Option<str>
+        @cli.Command(short: "n", value_name: "N", help: "most tokens to write (default 20)") max_new_tokens: Option<u64>
+        @cli.Command(value_name: "T", help: "randomness; 0 takes the best token (default 0)") temperature: Option<str>
+        @cli.Command(value_name: "K", help: "sample among the K best tokens (default all)") top_k: Option<u64>
+        @cli.Command(value_name: "P", help: "sample among the best tokens that reach probability P (default 1)") top_p: Option<str>
+        @cli.Command(value_name: "N", help: "random seed (default 0)") seed: Option<u64>
+        @cli.Command(help: "print token ids in place of text") print_ids: bool
+        @cli.Command(help: "carry on past the model's end token") ignore_eos: bool
+        @cli.Command(value_name: "4bit|8bit", help: "compress the split layers") compression: Option<str>
+        @cli.Command(value_name: "DIR", help: "where the split layers go (default: the model directory)") shards_dir: Option<str>
+        @cli.Command(help: "delete each original weight file once it is split") delete_original: bool
+        @cli.Command(help: "do not read the next layer ahead") no_prefetch: bool
+        @cli.Command(help: "report where the time went") profile: bool
+    }
+    @cli.Command(help: "split a checkpoint into one file per layer, and stop")
+    Split {
+        @cli.Command(positional: true, value_name: "MODEL", help: "directory of a Hugging Face checkpoint") model: str
+        @cli.Command(value_name: "4bit|8bit", help: "compress the split layers") compression: Option<str>
+        @cli.Command(value_name: "DIR", help: "where the split layers go (default: the model directory)") shards_dir: Option<str>
+        @cli.Command(help: "delete each original weight file once it is split") delete_original: bool
+    }
+    @cli.Command(help: "print the token ids of a text")
+    Tokenize {
+        @cli.Command(positional: true, value_name: "MODEL", help: "directory of a Hugging Face checkpoint") model: str
+        @cli.Command(positional: true, value_name: "TEXT", help: "the text") text: str
+    }
+    @cli.Command(help: "print the text of some token ids")
+    Detokenize {
+        @cli.Command(positional: true, value_name: "MODEL", help: "directory of a Hugging Face checkpoint") model: str
+        @cli.Command(positional: true, value_name: "IDS", help: "comma-separated token ids") ids: str
+    }
+    @cli.Command(help: "write the scores at every position as little-endian f32")
+    Logits {
+        @cli.Command(positional: true, value_name: "MODEL", help: "directory of a Hugging Face checkpoint") model: str
+        @cli.Command(value_name: "IDS", help: "comma-separated token ids") ids: str
+        @cli.Command(short: "o", value_name: "PATH", help: "the file to write") output: str
+        @cli.Command(value_name: "4bit|8bit", help: "compress the split layers") compression: Option<str>
+        @cli.Command(value_name: "DIR", help: "where the split layers go (default: the model directory)") shards_dir: Option<str>
+    }
+}
+
+/// A command line that parses but asks for something impossible.
+priv struct BadUse { why: str }
+
+priv fn compression_of(name: Option<str>) -> Compression fails { BadUse } {
+    let .Some(s) = name else { return .None }
+    if s == "4bit" { return .Bits4 }
+    if s == "8bit" { return .Bits8 }
+    fail BadUse { why: "--compression takes 4bit or 8bit, not $s" }
+}
+
+priv fn split_options(compression: Option<str>, dir: Option<str>, delete_original: bool) -> SplitOptions fails { BadUse } {
+    let into = if dir is .Some(d) { d.clone() } else { "" }
+    SplitOptions { into, compression: compression_of(compression)?, delete_original }
+}
+
+priv fn parse_ids(text: str) -> Vec<u32> fails { BadUse } {
+    let out: Vec<u32> = []
+    for part in text.split(",") {
+        let id = std.num.parse_u64(part.trim()) ?? fail BadUse { why: "--ids takes numbers separated by commas" }
+        if id > 0xFFFF_FFFF { fail BadUse { why: "token $id is outside the vocabulary" } }
+        out.push(id.to_u32())
+    }
+    out
+}
+
+priv fn number(flag: str, text: Option<str>, fallback: f32) -> f32 fails { BadUse } {
+    let .Some(s) = text else { return fallback }
+    let v = std.num.parse_f64(s) ?? fail BadUse { why: "$flag takes a number, not $s" }
+    if v < 0.0 || !v.is_finite() { fail BadUse { why: "$flag cannot be $s" } }
+    v.to_f32()
+}
+
+/// A single user message in the ChatML layout Qwen models are trained on, ready for the answer.
+pub fn chatml(system: Option<str>, user: str) -> str {
+    let head = if system is .Some(s) { "<|im_start|>system\n$s<|im_end|>\n" } else { "" }
+    "$head<|im_start|>user\n$user<|im_end|>\n<|im_start|>assistant\n"
+}
+
+/// Loads the config, splits the model if it is not split yet, and gives an engine over the layers.
+priv fn open(model: str, o: SplitOptions, prefetch: bool) -> Engine
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel }
+{
+    let config = Config.load(model)?
+    let shards = split(model, config, o)?
+    Engine.new(move config, shards, EngineOptions { prefetch })
+}
+
+priv fn seconds(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    let rest = "${ms % 1000 + 1000}"
+    "${ms / 1000}.${rest[1..]} s"
+}
+
+priv fn report(p: Profile) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("  opening files   ${seconds(p.open)}")
+    std.sys.Stdio.eprintln("  embedding       ${seconds(p.embed)}")
+    std.sys.Stdio.eprintln("  attention       ${seconds(p.attention)}")
+    std.sys.Stdio.eprintln("  feed-forward    ${seconds(p.mlp)}")
+    std.sys.Stdio.eprintln("  output scores   ${seconds(p.head)}")
+    std.sys.Stdio.eprintln("  weights mapped  ${p.mapped / 1_000_000} MB")
+    if std.perf.peak_rss_bytes() is .Some(b) { std.sys.Stdio.eprintln("  peak memory     ${b / 1_000_000} MB") }
+}
+
+priv fn execute(c: Cli) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel, BadUse, std.Malformed }
+{
+    match c {
+        .Generate {
+            model, prompt, prompt_file, ids, chat, system, max_new_tokens, temperature, top_k, top_p, seed,
+            print_ids, ignore_eos, compression, shards_dir, delete_original, no_prefetch, profile,
+        } => {
+            let sampling = Sampling {
+                temperature: number("--temperature", temperature, 0.0)?,
+                top_k: top_k ?? 0,
+                top_p: number("--top-p", top_p, 1.0)?,
+            }
+            let o = split_options(compression, shards_dir, delete_original)?
+            let given: u64 = 0
+            if prompt.is_some() { given += 1 }
+            if prompt_file.is_some() { given += 1 }
+            if ids.is_some() { given += 1 }
+            if given != 1 { fail BadUse { why: "give one of --prompt, --prompt-file or --ids" } }
+            let tokenizer = Tokenizer.load(model)?
+            let input: Vec<u32> = if ids is .Some(list) { parse_ids(list)? } else {
+                let text = if prompt is .Some(p) { p.clone() } else { std.sys.Fs.read_text(prompt_file ?? "")? }
+                if chat {
+                    if tokenizer.added_id("<|im_start|>").is_none() { fail BadUse { why: "--chat needs a ChatML model; this one has no <|im_start|> token" } }
+                    text = chatml(system, text)
+                }
+                tokenizer.encode(text, true)
+            }
+            let engine = open(model, o, !no_prefetch)?
+            let rng = std.rand.seeded(seed ?? 0)
+            let limit = max_new_tokens ?? 20
+            let made: Vec<u32> = []
+            let pending = std.bytes.Bytes.new()
+            let start = std.perf.now_ns()
+            let first: u64 = 0
+            let next = input.clone()
+            while made.len() < limit {
+                let scores = engine.forward(next, false)?
+                let id = sampling.pick(scores, mut rng)
+                if made.len() == 0 { first = std.perf.now_ns() }
+                made.push(id)
+                let ends = engine.config.eos.contains(id)
+                if print_ids {
+                    std.sys.Stdio.write_out(if made.len() == 1 { "$id" } else { ",$id" })?
+                } else if !tokenizer.is_special(id) {
+                    tokenizer.bytes_of(id, mut pending)
+                    write_ready(mut pending)?
+                }
+                if ends && !ignore_eos { break }
+                next = [id]
+            }
+            if pending.len() > 0 { std.sys.Stdio.write_out(std.text.from_utf8_lossy(pending))? }
+            std.sys.Stdio.write_out("\n")?
+            if profile && made.len() > 0 {
+                let end = std.perf.now_ns()
+                std.sys.Stdio.eprintln("${input.len()} prompt tokens in ${seconds(first - start)}, then ${made.len() - 1} tokens in ${seconds(end - first)}")
+                report(engine.profile)
+            }
+        },
+        .Split { model, compression, shards_dir, delete_original } => {
+            let config = Config.load(model)?
+            let o = split_options(compression, shards_dir, delete_original)?
+            let dir = split(model, config, o)?
+            std.sys.Stdio.write_out("$dir\n")?
+        },
+        .Tokenize { model, text } => {
+            let ids = Tokenizer.load(model)?.encode(text, true)
+            let shown: Vec<str> = ["$id" for id in ids]
+            std.sys.Stdio.write_out("${std.text.join(shown, ",")}\n")?
+        },
+        .Detokenize { model, ids } => {
+            let text = Tokenizer.load(model)?.decode(parse_ids(ids)?)
+            std.sys.Stdio.write_out("$text\n")?
+        },
+        .Logits { model, ids, output, compression, shards_dir } => {
+            let o = split_options(compression, shards_dir, false)?
+            let engine = open(model, o, true)?
+            let scores = engine.forward(parse_ids(ids)?, true)?
+            std.sys.Fs.write(output, f32_bytes(scores))?
+        },
+    }
+    0
+}
+
+/// Writes the part of `pending` that ends on a whole character and keeps the rest for the next token.
+priv fn write_ready(mut pending: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ready = whole_chars(pending)
+    if ready == 0 { return }
+    std.sys.Stdio.write_out(pending.view_of()[..ready])?
+    pending.consume(ready)
+}
+
+/// How many leading bytes of `b` do not cut a character short at the end.
+priv fn whole_chars(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..=std.num.min(n, 3) {
+        let c = b[n - back]
+        if c & 0xC0 == 0x80 { continue }
+        return if c >= 0xC0 && std.text.scalar_len(c) > back { n - back } else { n }
+    }
+    n
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let c: Cli = try { cli.try_parse_env_as<Cli>(NAME, VERSION)? } catch { u => return cli.report(u) }
+        try { execute(c)? } catch {
+            BadUse { why } => complain(why, 2),
+            BadModel { why } => complain(why, 1),
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
+            std.sys.IoError { kind, path } => complain("${std.sys.IoError { kind, path }}", 1),
+            std.Malformed { .. } => complain("the prompt file is not UTF-8 text", 1),
+        }
+    }
+}
+
+priv fn complain(why: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$NAME: $why")
+    code
+}
+
+test "a character split across tokens waits for its last byte" {
+    assert whole_chars(b"ab") == 2
+    assert whole_chars(b"a\xe4\xbd") == 1
+    assert whole_chars(b"a\xe4\xbd\xa0") == 4
+    assert whole_chars(b"\xf0\x9f\x98") == 0
+    assert whole_chars(b"") == 0
+}
+
+test "a chat prompt opens the assistant's turn" {
+    assert chatml(.None, "hi") == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    assert chatml(.Some("be brief"), "hi").starts_with("<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user")
+}

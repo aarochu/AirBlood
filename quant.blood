@@ -1,0 +1,145 @@
+/// AirLLM's two block-wise compressions, as bitsandbytes defines them: 4-bit NF4 over blocks of 64
+/// and an 8-bit code over blocks of 2048. Each block is scaled by its largest magnitude.
+namespace airllm
+
+pub const NF4_BLOCK: u64 = 64
+pub const BYTE_BLOCK: u64 = 2048
+
+/// How many blocks of `size` it takes to hold `n` values.
+pub fn blocks_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+@derive(Copy, Eq)
+pub enum Compression { None, Bits4, Bits8 }
+
+/// The values the 16 NF4 codes stand for.
+pub const NF4_CODE: [f32; 16] = [
+    -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
+    -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
+    0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
+    0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0,
+]
+
+/// `n` evenly spaced values from 0.1 to 1, rounded the way PyTorch's `linspace` rounds them.
+priv fn spaced(n: u64) -> Vec<f32> {
+    let step = (1.0 - 0.1) / (n - 1).to_f32()
+    [if i < n / 2 { std.f32.fma(step, i.to_f32(), 0.1) } else { std.f32.fma(-step, (n - 1 - i).to_f32(), 1.0) } for i in 0..n]
+}
+
+/// The 256 values the 8-bit codes stand for, sorted: seven decades either side of zero, each with
+/// twice as many steps as the smaller one before it (bitsandbytes' "dynamic" map).
+pub fn byte_code() -> Vec<f32> {
+    let decades: [f32; 7] = [0.000001, 0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0]
+    let out: Vec<f32> = [0.0, 1.0]
+    let steps: u64 = 1
+    for decade in decades {
+        let edges = spaced(steps + 1)
+        for i in 0..steps {
+            let v = decade * ((edges[i] + edges[i + 1]) / 2.0)
+            out.push(v)
+            out.push(-v)
+        }
+        steps *= 2
+    }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+/// `x` rounded to what `d` can hold. The original unpacks into this type, so its maths sees these values.
+@inline(always)
+pub fn rounded(x: f32, d: Dtype) -> f32 {
+    match d {
+        .F16 => x.to_f16().to_f32(),
+        .BF16 => {
+            let b = x.to_bits()
+            // Half a step up, or just under it when the kept part is even, so ties go to even.
+            std.f32.from_bits((b + 0x7FFF + (b >> 16 & 1)) & 0xFFFF_0000)
+        },
+        _ => x,
+    }
+}
+
+/// The index in sorted `code` of the value nearest to `x`, the higher of two as near (as bitsandbytes has it).
+priv fn nearest(code: [f32], x: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = code.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if code[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    if lo == code.len() { return lo - 1 }
+    if x - code[lo - 1] < code[lo] - x { lo - 1 } else { lo }
+}
+
+/// Block scales and codes for one tensor.
+pub struct Packed {
+    pub absmax: Vec<f32>
+    pub data: Vec<u8>
+}
+
+/// Blocks one task codes at a time.
+priv const RUN: u64 = 512
+
+/// Codes `m` against `code`, one byte per value, or two values per byte when `nibbles` is set.
+pub fn compress(m: Matrix, code: [f32], block: u64, nibbles: bool) -> Packed needs { std.tasks.Tasks } {
+    let n = m.rows * m.cols
+    let absmax = Vec.filled<f32>(blocks_of(n, block), 0.0)
+    std.tasks.par_for_chunks_mut(mut absmax.view_of_mut(), RUN) { run, mut tops =>
+        let values = Vec.filled<f32>(block, 0.0)
+        for b in 0..tops.len() {
+            let from = (run * RUN + b) * block
+            let count = std.num.min(block, n - from)
+            m.read(from, mut values.slice_mut(0, count))
+            for i in 0..count { tops[b] = std.f32.max(tops[b], values[i].abs()) }
+        }
+    }
+    let data = Vec.filled<u8>(if nibbles { blocks_of(n, 2) } else { n }, 0)
+    let packed = if nibbles { 2 } else { 1 }
+    std.tasks.par_for_chunks_mut(mut data.view_of_mut(), RUN * block / packed) { run, mut out =>
+        let from = run * RUN * block
+        let values = Vec.filled<f32>(std.num.min(RUN * block, n - from), 0.0)
+        m.read(from, mut values.view_of_mut())
+        for i in 0..values.len() {
+            let top = absmax[(from + i) / block]
+            let c = nearest(code, if top > 0.0 { values[i] / top } else { 0.0 }).to_u8()
+            if !nibbles { out[i] = c }
+            else if i % 2 == 0 { out[i / 2] = c << 4 }
+            else { out[i / 2] = out[i / 2] | c }
+        }
+    }
+    Packed { absmax, data }
+}
+
+test "a short last block and an odd count compress like the rest" {
+    let values: Vec<f32> = [((i * 37 % 101).to_f32() - 50.0) / 50.0 for i in 0..64 * 3 + 5]
+    let bytes = f32_bytes(values)
+    let m = Matrix { format: .F32, data: bytes, rows: 1, cols: values.len(), absmax: bytes[0..0], code: bytes[0..0], unpacked: .F32 }
+    let p = provide { std.tasks.PoolTasks } { compress(m, NF4_CODE, NF4_BLOCK, true) }
+    assert p.absmax.len() == 4 && p.data.len() == 99
+    for i in 0..values.len() {
+        let c = if i % 2 == 0 { p.data[i / 2] >> 4 } else { p.data[i / 2] & 15 }
+        assert c.to_u64() == nearest(NF4_CODE, values[i] / p.absmax[i / 64])
+    }
+}
+
+test "the NF4 codes are their own nearest values" {
+    for i in 0..16 { assert nearest(NF4_CODE, NF4_CODE[i]) == i }
+    assert nearest(NF4_CODE, 0.03) == 7
+    assert nearest(NF4_CODE, 5.0) == 15
+    assert nearest(NF4_CODE, -5.0) == 0
+}
+
+test "the 8-bit code table is sorted from just above -1 to 1" {
+    let code = byte_code()
+    assert code.len() == 256
+    assert code[0] > -1.0 && code[127] == 0.0 && code[255] == 1.0
+    for i in 1..256 { assert code[i - 1] <= code[i] }
+}
+
+test "rounding to bf16 goes to the nearest value, ties to even" {
+    assert rounded(1.0, .BF16) == 1.0
+    assert rounded(1.00390625, .BF16) == 1.0
+    assert rounded(1.01171875, .BF16) == 1.015625
+    assert rounded(-1.0078, .BF16) == -1.0078125
+    assert rounded(0.1, .F32) == 0.1
+}

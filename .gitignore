@@ -1,0 +1,5 @@
+/airllm
+/airllm.exe
+/target/
+__pycache__/
+splitted_model*/

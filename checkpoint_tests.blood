@@ -1,0 +1,31 @@
+/// Files that are damaged must be refused, never read past their end.
+namespace airllm
+
+/// What opening a safetensors file with this header and `data` bytes after it says.
+priv fn opening(header: str, data: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("airllm")?
+    defer { std.r#test.TempDir.close_quiet(move td) }
+    let path = std.path.join(std.r#test.TempDir.path(td), "t.safetensors")
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    for _ in 0..data { b.push_byte(0) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+    let said = try { TensorFile.open(path)? } catch {
+        BadModel { why } => return why,
+        std.sys.IoError { .. } => return "io error",
+    }
+    TensorFile.close(move said)
+    "opened"
+}
+
+test "damaged safetensors files are refused" {
+    provide { std.sys.Host } {
+        assert opening("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8)? == "opened"
+        assert opening("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 7)?.contains("does not fit")
+        assert opening("{\"a\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,8]}}", 8)?.contains("does not fit")
+        assert opening("{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,8]}}", 8)?.contains("impossibly large")
+        assert opening("{\"a\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[0,8]}}", 8)?.contains("I64")
+        assert opening("not json", 8)? != "opened"
+    }
+}

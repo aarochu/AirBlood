@@ -1,0 +1,41 @@
+/// The fixture models' sizes all divide by eight; these do not, so the leftover values get checked too.
+namespace airllm
+
+/// `rows` by `cols` small values that every format holds exactly.
+priv fn value(i: u64) -> f32 { ((i * 29 % 31).to_f32() - 15.0) / 8.0 }
+
+priv fn stored(n: u64, format: Format) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n {
+        match format {
+            .F16 => b.push_u16_le(value(i).to_f16().to_bits()),
+            .BF16 => b.push_u16_le((value(i).to_bits() >> 16).to_u16()),
+            _ => b.push_u32_le(value(i).to_bits()),
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "products match the plain sum at sizes that do not divide evenly" {
+    for format in [Format.F32, Format.F16, Format.BF16] {
+        for cols in [1u64, 7, 8, 13, 37] {
+            for n in 1..7 {
+                let rows: u64 = 5
+                let data = stored(rows * cols, format)
+                let m = Matrix { format, data, rows, cols, absmax: data[0..0], code: data[0..0], unpacked: .F32 }
+                let x: Vec<f32> = [value(i * 3 + 1) for i in 0..n * cols]
+                let bias: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+                let got = provide { std.tasks.PoolTasks } { matmul(m, x, bias) }
+                assert got.len() == n * rows
+                for t in 0..n {
+                    for r in 0..rows {
+                        let sum = bias[r]
+                        for c in 0..cols { sum += value(r * cols + c) * x[t * cols + c] }
+                        // Every term is a multiple of 1/64, so the sums are exact in any order.
+                        assert got[t * rows + r] == sum
+                    }
+                }
+            }
+        }
+    }
+}

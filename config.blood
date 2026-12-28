@@ -1,0 +1,174 @@
+/// The parts of a Hugging Face `config.json` that decide how a decoder runs. Anything this port
+/// does not compute is refused here, before any weight is read.
+namespace airllm
+
+pub struct Config {
+    pub arch: str
+    pub hidden: u64
+    pub intermediate: u64
+    pub layers: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub vocab: u64
+    pub max_positions: u64
+    pub norm_eps: f32
+    /// The output projection reuses the embedding matrix.
+    pub tied: bool
+    /// How many positions back each layer attends, itself included; `.None` for all of them.
+    pub window: Vec<Option<u64>>
+    /// The rotation per position of each pair of head dimensions.
+    pub inv_freq: Vec<f32>
+    pub eos: Vec<u32>
+}
+
+priv const ARCHS: [str; 4] = ["LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"]
+
+/// Reads `dir/config.json`, and the stop tokens from `dir/generation_config.json` when it is there.
+pub fn Config.load(dir: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let path = std.path.join(dir, "config.json")
+    let text = std.sys.Fs.read(path)?
+    let gen_path = std.path.join(dir, "generation_config.json")
+    let gen: Vec<u8> = if std.sys.Fs.exists(gen_path)? { std.sys.Fs.read(gen_path)? } else { b"{}" }
+    Config.parse(text, gen)?
+}
+
+pub fn Config.parse(config: [u8], generation: [u8]) -> Config fails { BadModel } {
+    try { parse_config(config, generation)? } catch {
+        std.json.Bad { .. } => fail BadModel { why: "config.json or generation_config.json is malformed or lacks a required field" },
+        BadModel { why } => fail BadModel { why },
+    }
+}
+
+priv fn parse_config(config: [u8], generation: [u8]) -> Config fails { BadModel, std.json.Bad } {
+    let c = std.json.Cursor.new(config)
+    let arch = c.field("architectures")?.index(0)?.as_str()?
+    if !ARCHS.any({ a => a == arch }) {
+        fail BadModel { why: "$arch is not supported; this port runs Llama, Mistral, Qwen2 and Qwen3 decoders" }
+    }
+    let act = c.str_or("hidden_act", "silu")?
+    if act != "silu" { fail BadModel { why: "activation $act is not supported" } }
+    if present(c, "quantization_config")? { fail BadModel { why: "checkpoints that are already quantized are not supported" } }
+
+    let hidden = c.field("hidden_size")?.as_u64()?
+    let layers = c.field("num_hidden_layers")?.as_u64()?
+    let heads = c.field("num_attention_heads")?.as_u64()?
+    if heads == 0 || hidden == 0 || layers == 0 { fail BadModel { why: "config.json has a zero size" } }
+    let head_dim = number_or(c, "head_dim", if arch == "Qwen3ForCausalLM" { 128 } else { hidden / heads })?
+    let kv_heads = number_or(c, "num_key_value_heads", heads)?
+    if kv_heads == 0 || heads % kv_heads != 0 || head_dim == 0 || head_dim % 2 != 0 {
+        fail BadModel { why: "$heads heads, $kv_heads key-value heads of $head_dim dimensions do not fit together" }
+    }
+    let eos = token_list(std.json.Cursor.new(generation))?
+    if eos.len() == 0 { eos = token_list(c)? }
+    Config {
+        arch: arch.clone(),
+        hidden,
+        intermediate: c.field("intermediate_size")?.as_u64()?,
+        layers,
+        heads,
+        kv_heads,
+        head_dim,
+        vocab: c.field("vocab_size")?.as_u64()?,
+        max_positions: number_or(c, "max_position_embeddings", 32_768)?,
+        norm_eps: c.f64_or("rms_norm_eps", 0.000001)?.to_f32(),
+        tied: c.bool_or("tie_word_embeddings", false)?,
+        window: windows(c, arch, layers)?,
+        inv_freq: rope(c, head_dim)?,
+        eos,
+    }
+}
+
+/// Whether `key` is there and not `null`.
+priv fn present(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    !(v.kind()? is .Null)
+}
+
+priv fn number_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    if present(c, key)? { c.field(key)?.as_u64()? } else { fallback }
+}
+
+/// `eos_token_id`, which is one id or a list of them.
+priv fn token_list(c: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    if !present(c, "eos_token_id")? { return out }
+    let v = c.field("eos_token_id")?
+    if !(v.kind()? is .Array) {
+        out.push(v.as_u64()?.to_u32())
+        return out
+    }
+    while v.next_elem()? is .Some(id) { out.push(id.as_u64()?.to_u32()) }
+    out
+}
+
+priv fn windows(c: std.json.Cursor, arch: str, layers: u64) -> Vec<Option<u64>> fails { BadModel, std.json.Bad } {
+    // Llama has no window. Qwen states one even when `use_sliding_window` turns it off.
+    let on = arch == "MistralForCausalLM" || (arch != "LlamaForCausalLM" && c.bool_or("use_sliding_window", false)?)
+    let size: Option<u64> = if on && present(c, "sliding_window")? { .Some(c.field("sliding_window")?.as_u64()?) } else { .None }
+    if size is .Some(0) { fail BadModel { why: "a sliding window of 0 positions cannot run" } }
+    let out: Vec<Option<u64>> = []
+    if size.is_some() && arch != "MistralForCausalLM" {
+        if !present(c, "layer_types")? { fail BadModel { why: "a sliding window without layer_types is not supported" } }
+        let kinds = c.field("layer_types")?
+        while kinds.next_elem()? is .Some(k) {
+            out.push(if k.as_str()? == "sliding_attention" { size } else { .None })
+        }
+        if out.len() != layers { fail BadModel { why: "layer_types lists ${out.len()} layers, not $layers" } }
+        return out
+    }
+    for _ in 0..layers { out.push(size) }
+    out
+}
+
+/// Rotary frequencies, in the single precision PyTorch works them out in.
+priv fn rope(c: std.json.Cursor, head_dim: u64) -> Vec<f32> fails { BadModel, std.json.Bad } {
+    // Transformers 5 writes `rope_parameters`; earlier versions wrote `rope_theta` and `rope_scaling`.
+    let key = if present(c, "rope_parameters")? { "rope_parameters" } else { "rope_scaling" }
+    let r = if present(c, key)? { c.field(key)? } else { std.json.Cursor.new(b"{}") }
+    let theta = r.f64_or("rope_theta", c.f64_or("rope_theta", 10_000.0)?)?
+    if r.f64_or("partial_rotary_factor", 1.0)? != 1.0 { fail BadModel { why: "partial rotary embeddings are not supported" } }
+    let kind = r.str_or("rope_type", r.str_or("type", "default")?)?
+    let out: Vec<f32> = []
+    for i in 0..head_dim / 2 {
+        let power = (2 * i).to_f32() / head_dim.to_f32()
+        out.push(1.0 / std.f64.pow(theta, power.to_f64()).to_f32())
+    }
+    if kind == "default" { return out }
+    if kind != "linear" && kind != "llama3" { fail BadModel { why: "rope type $kind is not supported" } }
+    let factor = r.field("factor")?.as_f64()?.to_f32()
+    if kind == "linear" {
+        for f in mut out { f = f / factor }
+        return out
+    }
+    let low = r.field("low_freq_factor")?.as_f64()?.to_f32()
+    let high = r.field("high_freq_factor")?.as_f64()?.to_f32()
+    let original = r.field("original_max_position_embeddings")?.as_f64()?.to_f32()
+    for f in mut out {
+        let wavelength = std.f32.TAU / f
+        if wavelength > original / low {
+            f = f / factor
+        } else if wavelength >= original / high {
+            let smooth = (original / wavelength - low) / (high - low)
+            f = (1.0 - smooth) * f / factor + smooth * f
+        }
+    }
+    out
+}
+
+test "a Llama config reads its sizes and defaults" {
+    let c = Config.parse(
+        b"{\"architectures\":[\"LlamaForCausalLM\"],\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"intermediate_size\":128,\"vocab_size\":100,\"eos_token_id\":[2,3]}",
+        b"{}",
+    )?
+    assert c.head_dim == 16
+    assert c.kv_heads == 4
+    assert c.eos.len() == 2
+    assert c.window.len() == 2 && c.window[0].is_none()
+    assert c.inv_freq[0] == 1.0
+}
+
+test "what this port cannot compute is refused by name" {
+    let e = try Config.parse(b"{\"architectures\":[\"MambaForCausalLM\"]}", b"{}")
+    assert e is .Err(BadModel { why }) && why.contains("MambaForCausalLM")
+}

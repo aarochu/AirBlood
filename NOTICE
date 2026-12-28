@@ -1,0 +1,9 @@
+AirBlood
+A port to the Blood language of AirLLM 4.0.1 (https://github.com/lyogavin/airllm),
+which is licensed under the Apache License, Version 2.0. The code was rewritten; the
+layer-by-layer design, the command options and the split-file format follow AirLLM.
+This project is not affiliated with or endorsed by the AirLLM authors.
+
+nfc_data.blood is generated from the Unicode Character Database 16.0.0.
+Copyright (c) 1991-2024 Unicode, Inc. Licensed under the Unicode License v3
+(https://www.unicode.org/license.txt).

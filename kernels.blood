@@ -1,0 +1,281 @@
+/// The arithmetic every layer runs: reading stored weights as `f32`, dot products and matrix products.
+namespace airllm
+
+@inline(always)
+priv fn f32_at(d: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, i * 4)) }
+
+@inline(always)
+priv fn bf16_bits(x: i32) -> f32 { std.f32.from_bits(x.to_u32() << 16) }
+
+/// Eight bf16 values: the top halves of eight `f32`s.
+@inline(always)
+priv fn load_bf16(d: [u8], at: u64) -> simd<f32, 8> {
+    let h = std.simd.i32x8.to_array(std.simd.i32x8.widen_i16(std.simd.i16x8.load(d, at)))
+    std.simd.f32x8.from_array([
+        bf16_bits(h[0]), bf16_bits(h[1]), bf16_bits(h[2]), bf16_bits(h[3]),
+        bf16_bits(h[4]), bf16_bits(h[5]), bf16_bits(h[6]), bf16_bits(h[7]),
+    ])
+}
+
+/// Writes the `out.len()` values from flat index `from` on as `f32`, whichever way `m` stores them.
+pub fn Matrix.read(m: Matrix, from: u64, mut out: [f32]) {
+    match m.format {
+        .F32 => read_f32(m.data, from, mut out),
+        .F16 => read_f16(m.data, from, mut out),
+        .BF16 => read_bf16(m.data, from, mut out),
+        .Nf4 => read_nf4(m, from, mut out),
+        .Code8 => read_code8(m, from, mut out),
+    }
+}
+
+priv fn read_f32(d: [u8], from: u64, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(d, (from + i) * 4), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = f32_at(d, from + i)
+        i += 1
+    }
+}
+
+priv fn read_f16(d: [u8], from: u64, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f16x8.load(d, (from + i) * 2).to_f32(), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = std.f16.from_bits(std.bytes.load_u16_le(d, (from + i) * 2)).to_f32()
+        i += 1
+    }
+}
+
+priv fn read_bf16(d: [u8], from: u64, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(load_bf16(d, (from + i) * 2), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = std.f32.from_bits(std.bytes.load_u16_le(d, (from + i) * 2).to_u32() << 16)
+        i += 1
+    }
+}
+
+priv fn read_nf4(m: Matrix, from: u64, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let at = from + i
+        let end = std.num.min(n, i + NF4_BLOCK - at % NF4_BLOCK)
+        let scale = f32_at(m.absmax, at / NF4_BLOCK)
+        let table: [f32; 16] = [0.0; 16]
+        for c in 0..16 { table[c] = rounded(f32_at(m.code, c) * scale, m.unpacked) }
+        if at % 2 == 1 {
+            out[i] = table[(m.data[at / 2] & 15).to_u64()]
+            i += 1
+        }
+        while i + 2 <= end {
+            let b = m.data[(from + i) / 2]
+            out[i] = table[(b >> 4).to_u64()]
+            out[i + 1] = table[(b & 15).to_u64()]
+            i += 2
+        }
+        if i < end {
+            out[i] = table[(m.data[(from + i) / 2] >> 4).to_u64()]
+            i += 1
+        }
+    }
+}
+
+priv fn read_code8(m: Matrix, from: u64, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let at = from + i
+        let end = std.num.min(n, i + BYTE_BLOCK - at % BYTE_BLOCK)
+        let scale = f32_at(m.absmax, at / BYTE_BLOCK)
+        let table: [f32; 256] = [0.0; 256]
+        for c in 0..256 { table[c] = rounded(f32_at(m.code, c) * scale, m.unpacked) }
+        for k in i..end { out[k] = table[m.data[from + k].to_u64()] }
+        i = end
+    }
+}
+
+/// `a · b` over their first `b.len()` values.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = b.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+/// `dot` against a stored bf16 row, without unpacking it first.
+priv fn dot_bf16(d: [u8], x: [f32]) -> f32 {
+    let n = x.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(load_bf16(d, i * 2), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(load_bf16(d, i * 2 + 16), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = std.simd.f32x8.fma(load_bf16(d, i * 2 + 32), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = std.simd.f32x8.fma(load_bf16(d, i * 2 + 48), std.simd.f32x8.load_slice(x, i + 24), s3)
+        i += 32
+    }
+    let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < n {
+        sum += std.f32.from_bits(std.bytes.load_u16_le(d, i * 2).to_u32() << 16) * x[i]
+        i += 1
+    }
+    sum
+}
+
+/// One row against four inputs at once, so the row is loaded once and stays in registers.
+priv fn dot4(w: [f32], x: [f32], n: u64, mut out: [f32]) {
+    let z = std.simd.f32x8.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let b3 = z
+    let i: u64 = 0
+    while i + 16 <= n {
+        let p = std.simd.f32x8.load_slice(w, i)
+        let q = std.simd.f32x8.load_slice(w, i + 8)
+        a0 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(x, i), a0)
+        b0 = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(x, i + 8), b0)
+        a1 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(x, n + i), a1)
+        b1 = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(x, n + i + 8), b1)
+        a2 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(x, 2 * n + i), a2)
+        b2 = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(x, 2 * n + i + 8), b2)
+        a3 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(x, 3 * n + i), a3)
+        b3 = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(x, 3 * n + i + 8), b3)
+        i += 16
+    }
+    let s: [f32; 4] = [
+        std.simd.f32x8.reduce_add(a0 + b0), std.simd.f32x8.reduce_add(a1 + b1),
+        std.simd.f32x8.reduce_add(a2 + b2), std.simd.f32x8.reduce_add(a3 + b3),
+    ]
+    for t in 0..4 {
+        for k in i..n { s[t] = s[t] + w[k] * x[t * n + k] }
+        out[t] = s[t]
+    }
+}
+
+/// Multiply-adds in one parallel piece: enough that handing it to a thread costs little beside it.
+priv const PIECE: u64 = 262_144
+
+/// `x · mᵀ + bias` for the `x.len() / m.cols` input rows in `x`, giving one output row for each.
+pub fn matmul(m: Matrix, x: [f32], bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols = m.cols
+    let n = x.len() / cols
+    // Worked out one weight row at a time, so weights are read once in file order: `[row][input]`.
+    let by_row = Vec.filled<f32>(m.rows * n, 0.0)
+    let step = std.num.max(PIECE / (cols * n), 1)
+    std.tasks.par_for_chunks_mut(mut by_row.view_of_mut(), step * n) { piece, mut out =>
+        let first = piece * step
+        let direct = m.format is .BF16 && n < 4
+        let row = Vec.filled<f32>(if direct { 0 } else { cols }, 0.0)
+        for k in 0..out.len() / n {
+            let r = first + k
+            if direct {
+                let d = m.data[r * cols * 2..(r + 1) * cols * 2]
+                for t in 0..n { out[k * n + t] = dot_bf16(d, x[t * cols..(t + 1) * cols]) }
+            } else {
+                m.read(r * cols, mut row.view_of_mut())
+                let t: u64 = 0
+                while t + 4 <= n {
+                    dot4(row, x[t * cols..(t + 4) * cols], cols, mut out[k * n + t..k * n + t + 4])
+                    t += 4
+                }
+                while t < n {
+                    out[k * n + t] = dot(row, x[t * cols..(t + 1) * cols])
+                    t += 1
+                }
+            }
+            if bias.len() > 0 {
+                for t in 0..n { out[k * n + t] = out[k * n + t] + bias[r] }
+            }
+        }
+    }
+    if n == 1 { by_row } else { transpose(by_row, m.rows, n) }
+}
+
+priv fn transpose(a: [f32], rows: u64, cols: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(rows * cols, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), rows) { c, mut line =>
+        for r in 0..rows { line[r] = a[r * cols + c] }
+    }
+    out
+}
+
+/// Scales each `weight.len()`-long row of `x` to unit root mean square, then by `weight`.
+pub fn rms_norm(mut x: [f32], weight: [f32], eps: f32) {
+    let n = weight.len()
+    let at: u64 = 0
+    while at < x.len() {
+        let row = x[at..at + n]
+        let mean = dot(row, row) / n.to_f32()
+        let scale = 1.0 / (mean + eps).sqrt()
+        for i in 0..n { x[at + i] = weight[i] * (x[at + i] * scale) }
+        at += n
+    }
+}
+
+pub fn softmax(mut x: [f32]) {
+    let top = -std.f32.INFINITY
+    for v in x { top = std.f32.max(top, v) }
+    let sum: f32 = 0.0
+    for v in mut x {
+        v = (v - top).exp()
+        sum += v
+    }
+    for v in mut x { v = v / sum }
+}
+
+/// `y += a · x`.
+pub fn add_scaled(mut y: [f32], a: f32, x: [f32]) {
+    let n = y.len()
+    let s = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i,
+        )
+        i += 8
+    }
+    while i < n {
+        y[i] = y[i] + a * x[i]
+        i += 1
+    }
+}

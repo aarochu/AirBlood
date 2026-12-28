@@ -1,0 +1,117 @@
+/// Unicode canonical composition (NFC), which Qwen's tokenizer applies before it splits text.
+namespace airllm
+
+/// The row of three-column `table` whose first column is `a` (and second is `b`, when `pair` is set).
+priv fn row_of(table: [u32], a: u32, b: u32, pair: bool) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = table[mid * 3]
+        let y = table[mid * 3 + 1]
+        if x == a && (!pair || y == b) { return .Some(mid * 3) }
+        if x < a || (pair && x == a && y < b) { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn class_of(c: u32) -> u32 {
+    if c < 0x300 { return 0 }
+    let lo: u64 = 0
+    let hi = NFC_CLASS.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < NFC_CLASS[mid * 3] { hi = mid }
+        else if c > NFC_CLASS[mid * 3 + 1] { lo = mid + 1 }
+        else { return NFC_CLASS[mid * 3 + 2] }
+    }
+    0
+}
+
+/// Appends `c`'s full canonical decomposition.
+priv fn decompose(c: u32, mut out: Vec<u32>) {
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        let s = c - 0xAC00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11A7 + s % 28) }
+        return
+    }
+    // The chain goes through first scalars only, so the seconds come out last to first.
+    let tail: Vec<u32> = []
+    let head = c
+    while row_of(NFC_DECOMP, head, 0, false) is .Some(at) {
+        head = NFC_DECOMP[at + 1]
+        if NFC_DECOMP[at + 2] != 0 { tail.push(NFC_DECOMP[at + 2]) }
+    }
+    out.push(head)
+    for i in 0..tail.len() { out.push(tail[tail.len() - 1 - i]) }
+}
+
+priv fn compose(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28)
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return .Some(a + b - 0x11A7) }
+    let .Some(at) = row_of(NFC_COMP, a, b, true) else { return .None }
+    .Some(NFC_COMP[at + 2])
+}
+
+/// `text` in Normalization Form C.
+pub fn nfc(text: str) -> str {
+    // No scalar below U+0300 decomposes under NFC or combines with another one below it.
+    let plain = true
+    for c in text.chars() { if c >= 0x300 { plain = false } }
+    if plain { return text.clone() }
+
+    let all: Vec<u32> = []
+    for c in text.chars() { decompose(c, mut all) }
+    // Canonical ordering: a stable insertion sort within each run of combining marks.
+    for i in 1..all.len() {
+        let cls = class_of(all[i])
+        let j = i
+        while cls != 0 && j > 0 && class_of(all[j - 1]) > cls {
+            let t = all[j - 1]
+            all[j - 1] = all[j]
+            all[j] = t
+            j -= 1
+        }
+    }
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last: u32 = 0
+    for c in all {
+        let cls = class_of(c)
+        if starter is .Some(s) {
+            // A mark is blocked from its starter by an earlier mark of the same or a higher class.
+            let free = if out.len() == s + 1 { true } else { last != 0 && last < cls }
+            if free && compose(out[s], c) is .Some(joined) {
+                out[s] = joined
+                continue
+            }
+        }
+        if cls == 0 { starter = .Some(out.len()) }
+        last = cls
+        out.push(c)
+    }
+    let s = ""
+    for c in out { std.text.push_scalar(mut s, c) }
+    s
+}
+
+test "text already composed is unchanged" {
+    assert nfc("plain café 你好 한글 😀") == "plain café 你好 한글 😀"
+    assert nfc("") == ""
+}
+
+test "marks compose with their base letter" {
+    assert nfc("cafe\u{301}") == "caf\u{e9}"
+    assert nfc("\u{1112}\u{1161}\u{11ab}") == "\u{d55c}"
+    assert nfc("\u{212b}") == "\u{c5}"
+}
+
+test "marks are reordered, and composition exclusions stay apart" {
+    assert nfc("q\u{307}\u{323}") == "q\u{323}\u{307}"
+    assert nfc("\u{958}") == "\u{915}\u{93c}"
+    assert nfc("\u{1e9b}\u{323}") == "\u{1e9b}\u{323}"
+}

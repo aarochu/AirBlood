@@ -1,0 +1,255 @@
+/// Splitting a checkpoint into one file per layer, in the layout AirLLM writes: `<module>.safetensors`
+/// beside a `<module>.safetensors.done` marker, under `splitted_model` or `splitted_model.<4bit|8bit>`.
+namespace airllm
+
+pub struct SplitOptions {
+    /// Where the split goes; the model directory when empty.
+    pub into: str = ""
+    pub compression: Compression = Compression.None
+    /// Removes each original weight file once every layer in it is written.
+    pub delete_original: bool = false
+}
+
+pub const EMBED: str = "model.embed_tokens"
+pub const NORM: str = "model.norm"
+pub const HEAD: str = "lm_head"
+
+pub fn layer_name(i: u64) -> str { "model.layers.$i" }
+
+pub fn shard_path(dir: str, module: str) -> str { std.path.join(dir, "$module.safetensors") }
+
+priv fn marker_path(dir: str, module: str) -> str { std.path.join(dir, "$module.safetensors.done") }
+
+priv fn is_done(dir: str, module: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(shard_path(dir, module))? && std.sys.Fs.exists(marker_path(dir, module))?
+}
+
+/// One original tensor and the file it is in.
+priv struct Source { name: str, file: str }
+
+/// The files under `model_dir` that hold each tensor.
+priv fn sources(model_dir: str) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let out: Vec<Source> = []
+    let index = std.path.join(model_dir, "model.safetensors.index.json")
+    if std.sys.Fs.exists(index)? {
+        let text = std.sys.Fs.read(index)?
+        try { read_index(text, mut out)? } catch {
+            std.json.Bad { .. } => fail BadModel { why: "$index is malformed" },
+            BadModel { why } => fail BadModel { why },
+        }
+        return out
+    }
+    let single = std.path.join(model_dir, "model.safetensors")
+    if !std.sys.Fs.exists(single)? {
+        fail BadModel { why: "$model_dir has no model.safetensors or model.safetensors.index.json (PyTorch .bin files are not supported)" }
+    }
+    let f = TensorFile.open(single)?
+    for t in f.tensors { out.push(Source { name: t.name.clone(), file: "model.safetensors" }) }
+    TensorFile.close(move f)
+    out
+}
+
+priv fn read_index(text: [u8], mut out: Vec<Source>) fails { std.json.Bad, BadModel } {
+    let map = std.json.Cursor.new(text).field("weight_map")?
+    while map.next_field()? is .Some(f) {
+        let file = f.value.as_str()?
+        // The index names files beside itself; anything else could read or delete outside the model.
+        if file.contains("/") || file.contains("\\") || file == ".." {
+            fail BadModel { why: "model.safetensors.index.json names a file outside the model directory: $file" }
+        }
+        out.push(Source { name: f.key_str()?, file })
+    }
+}
+
+priv fn owns(module: str, tensor: str) -> bool {
+    tensor.len() > module.len() && tensor.starts_with(module) && tensor.byte(module.len()) == '.'
+}
+
+/// Makes sure every layer of the model in `model_dir` has its own file, and returns their directory.
+/// Layers already written are kept, so an interrupted split picks up where it stopped.
+pub fn split(model_dir: str, c: Config, o: SplitOptions) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel }
+{
+    let leaf = match o.compression {
+        .None => "splitted_model",
+        .Bits4 => "splitted_model.4bit",
+        .Bits8 => "splitted_model.8bit",
+    }
+    let dir = std.path.join(if o.into.len() > 0 { o.into } else { model_dir }, leaf)
+    let modules: Vec<str> = [EMBED.clone()]
+    for i in 0..c.layers { modules.push(layer_name(i)) }
+    modules.push(NORM.clone())
+    // Tied models may still ship a head; like the original, it is only split when it is there.
+    if !c.tied { modules.push(HEAD.clone()) }
+    let missing: Vec<str> = []
+    for m in modules { if !is_done(dir, m)? { missing.push(m.clone()) } }
+    if missing.len() == 0 { return dir }
+
+    let all = sources(model_dir)?
+    for m in missing {
+        if !all.any({ s => owns(m, s.name) }) { fail BadModel { why: "the checkpoint has no weights for $m" } }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    if !o.delete_original { check_space(model_dir, dir, all, missing, o.compression)? }
+    for i in 0..missing.len() {
+        std.sys.Stdio.eprintln("splitting ${i + 1}/${missing.len()}: ${missing[i]}")
+        write_module(model_dir, dir, missing[i], all, o.compression)?
+        if o.delete_original { delete_finished(model_dir, all, missing[i + 1..], missing[i])? }
+    }
+    dir
+}
+
+/// Removes the original files that held `module`, unless a layer in `later` still needs them.
+priv fn delete_finished(model_dir: str, all: [Source], later: [str], module: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    for file in files_of(all, module) {
+        if later.any({ m => files_of(all, m).contains(file) }) { continue }
+        let path = std.path.join(model_dir, file)
+        if !std.sys.Fs.exists(path)? { continue }
+        // A Hugging Face cache holds links; the space is in the file they point to.
+        let target = std.sys.Fs.resolve(path)?
+        std.sys.Stdio.eprintln("deleting original file: $path")
+        std.sys.Fs.remove(path)?
+        if target != path && std.sys.Fs.exists(target)? { std.sys.Fs.remove(target)? }
+    }
+}
+
+priv fn files_of(all: [Source], module: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in all { if owns(module, s.name) && !out.contains(s.file) { out.push(s.file.clone()) } }
+    out
+}
+
+/// Refuses to start a split the disk cannot hold.
+priv fn check_space(model_dir: str, dir: str, all: [Source], missing: [str], how: Compression)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, BadModel }
+{
+    let files: Vec<str> = []
+    for s in all { if !files.contains(s.file) { files.push(s.file.clone()) } }
+    let total: u64 = 0
+    for f in files { total += std.sys.Fs.stat(std.sys.Fs.resolve(std.path.join(model_dir, f))?)?.len }
+    // AirLLM's own estimates of the compressed sizes.
+    let need = match how {
+        .None => total,
+        .Bits4 => (total.to_f64() * 0.2813).to_u64(),
+        .Bits8 => total / 2,
+    }
+    // What is already split needs no new room. Layers are near enough equal for an estimate.
+    let done = 1.0 - missing.len().to_f64() / (module_count(all)).to_f64()
+    need -= std.num.min(need, (need.to_f64() * std.f64.max(done, 0.0)).to_u64())
+    let .Some(free) = free_bytes(dir) else {
+        std.sys.Stdio.eprintln("warning: could not measure free disk space; splitting anyway")
+        return
+    }
+    if free < need {
+        fail BadModel { why: "splitting needs about ${need / 1_000_000} MB but $dir has ${free / 1_000_000} MB free; use --shards-dir for another disk, or --delete-original" }
+    }
+}
+
+priv fn module_count(all: [Source]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for s in all {
+        let parts = s.name.split(".")
+        let _ = seen.insert(if parts.len() > 2 && parts[1] == "layers" { "layer ${parts[2]}" } else { parts[parts.len() - 2].clone() })
+    }
+    std.num.max(seen.len(), 1)
+}
+
+/// Free space on the disk holding `dir`, from `df`: Blood's library has no call for it.
+priv fn free_bytes(dir: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-Pk")
+    std.sys.arg(mut cmd, dir)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = ran else { return .None }
+    let lines = out.stdout.lines()
+    if lines.len() < 2 { return .None }
+    let fields: Vec<str> = []
+    for f in lines[1].split(" ") { if f.len() > 0 { fields.push(f.clone()) } }
+    if fields.len() < 4 { return .None }
+    let kb: Option<u64> = try std.num.parse_u64(fields[3])
+    let .Some(n) = kb else { return .None }
+    .Some(n * 1024)
+}
+
+/// Writes `module`'s tensors to their own file, then its marker.
+priv fn write_module(model_dir: str, dir: str, module: str, all: [Source], how: Compression)
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, BadModel }
+{
+    let to = shard_path(dir, module)
+    let files = files_of(all, module)
+    // A file that holds this module and nothing else is already the shard: link it, copy if we cannot.
+    if how is .None && files.len() == 1 && all.all({ s => s.file != files[0] || owns(module, s.name) }) {
+        if std.sys.Fs.exists(to)? { std.sys.Fs.remove(to)? }
+        let real = std.sys.Fs.resolve(std.path.join(model_dir, files[0]))?
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(real), std.path.OsPath.from_str(to))
+        if linked.is_err() { let _ = std.sys.Fs.copy_file_with(real, to, std.sys.CopyOptions {})? }
+    } else {
+        let blobs: Map<str, Vec<u8>> = Map.new()
+        let parts: Vec<Part> = []
+        for file in files {
+            let f = TensorFile.open(std.path.join(model_dir, file))?
+            let r = try gather(f, module, how, mut parts, mut blobs)
+            TensorFile.close(move f)
+            r?
+        }
+        let header = header_for(mut parts)
+        let fd = std.sys.Fs.open(to, .Truncate)?
+        let r = try write_parts(fd, header, parts, blobs)
+        std.sys.Fs.close(move fd)?
+        r?
+    }
+    std.sys.Fs.write(marker_path(dir, module), [])?
+}
+
+priv fn write_parts(fd: std.os.Fd, header: [u8], parts: [Part], blobs: Map<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, header)?
+    for p in parts {
+        let .Some(b) = blobs.get_view(p.name) else { continue }
+        std.sys.Fs.write_all(fd, b.view_of())?
+    }
+}
+
+priv fn f32_bytes(xs: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 4)
+    for x in xs { out.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Collects `module`'s tensors from `f`, compressed as `how` says.
+priv fn gather(f: TensorFile, module: str, how: Compression, mut parts: Vec<Part>, mut blobs: Map<str, Vec<u8>>) needs { std.tasks.Tasks } fails { BadModel } {
+    for t in f.tensors {
+        if !owns(module, t.name) { continue }
+        // Like AirLLM, norms and biases stay as they are.
+        if how is .None || t.shape.len() < 2 {
+            add(mut parts, mut blobs, t.name, t.dtype, t.shape, f.bytes(t).to_vec())
+            continue
+        }
+        let m = f.need(t.name)?
+        if how is .Bits8 {
+            let code = byte_code()
+            let p = compress(m, code, BYTE_BLOCK, false)
+            add(mut parts, mut blobs, "${t.name}.8bit.absmax", .F32, [p.absmax.len()], f32_bytes(p.absmax))
+            add(mut parts, mut blobs, "${t.name}.8bit.code", .F32, [256], f32_bytes(code))
+            add(mut parts, mut blobs, t.name, .U8, t.shape, p.data.clone())
+            continue
+        }
+        let p = compress(m, NF4_CODE, NF4_BLOCK, true)
+        let meta: str = "{\"quant_type\": \"nf4\", \"blocksize\": 64, \"dtype\": \"${t.dtype.torch_name()}\", \"shape\": [${m.rows}, ${m.cols}]}"
+        let state = std.bytes.of_str(meta)
+        add(mut parts, mut blobs, "${t.name}.4bit.absmax", .F32, [p.absmax.len()], f32_bytes(p.absmax))
+        add(mut parts, mut blobs, "${t.name}.4bit.quant_map", .F32, [16], f32_bytes(NF4_CODE))
+        add(mut parts, mut blobs, "${t.name}.4bit.quant_state.bitsandbytes__nf4", .U8, [state.len()], state.clone())
+        add(mut parts, mut blobs, t.name, .U8, [p.data.len(), 1], p.data.clone())
+    }
+}
+
+priv fn add(mut parts: Vec<Part>, mut blobs: Map<str, Vec<u8>>, name: str, dtype: Dtype, shape: [u64], move data: Vec<u8>) {
+    parts.push(Part { name: name.clone(), dtype, shape: shape.to_vec(), size: data.len() })
+    blobs.insert(name.clone(), move data)
+}

@@ -1,0 +1,275 @@
+/// Safetensors files: a header of names, types and shapes over tensor data that is read where the
+/// file is mapped, so opening a multi-gigabyte layer copies nothing.
+namespace airllm
+
+/// A model directory this port cannot read, with the reason.
+@derive(Eq, Show)
+pub struct BadModel { pub why: str }
+
+@derive(Copy, Eq)
+pub enum Dtype { F32, F16, BF16, U8 }
+
+/// The name safetensors gives the type.
+pub fn Dtype.name(d: Dtype) -> str {
+    match d {
+        .F32 => "F32",
+        .F16 => "F16",
+        .BF16 => "BF16",
+        .U8 => "U8",
+    }
+}
+
+/// The name PyTorch gives the type, which the 4-bit metadata records.
+pub fn Dtype.torch_name(d: Dtype) -> str {
+    match d {
+        .F32 => "float32",
+        .F16 => "float16",
+        .BF16 => "bfloat16",
+        .U8 => "uint8",
+    }
+}
+
+pub fn Dtype.size(d: Dtype) -> u64 {
+    match d {
+        .F32 => 4,
+        .F16 | .BF16 => 2,
+        .U8 => 1,
+    }
+}
+
+priv fn dtype_of(name: str) -> Option<Dtype> {
+    if name == "F32" { return .Some(.F32) }
+    if name == "F16" { return .Some(.F16) }
+    if name == "BF16" { return .Some(.BF16) }
+    if name == "U8" { return .Some(.U8) }
+    .None
+}
+
+/// One tensor's place in a file. `from..to` are offsets from the start of the file.
+pub struct Tensor {
+    pub name: str
+    pub dtype: Dtype
+    pub shape: Vec<u64>
+    pub from: u64
+    pub to: u64
+}
+
+/// How a weight's numbers are stored.
+@derive(Copy, Eq)
+pub enum Format { F32, F16, BF16, Nf4, Code8 }
+
+/// A tensor to read as numbers, borrowed from the file it is mapped from. A 1-D tensor is one row.
+pub struct Matrix {
+    pub format: Format
+    pub data: [u8]
+    pub rows: u64
+    pub cols: u64
+    /// For compressed formats, each block's largest magnitude as little-endian `f32`.
+    pub absmax: [u8]
+    /// For compressed formats, the value each code stands for as little-endian `f32`.
+    pub code: [u8]
+    /// For compressed formats, the type unpacked values are rounded to.
+    pub unpacked: Dtype
+}
+
+pub linear struct TensorFile {
+    priv map: std.ReadMap
+    pub tensors: Vec<Tensor>
+}
+
+priv fn parse_header(path: str, bytes: [u8]) -> Vec<Tensor> fails { BadModel } {
+    if bytes.len() < 8 { fail BadModel { why: "$path is too short to be a safetensors file" } }
+    let size = std.bytes.load_u64_le(bytes, 0)
+    if size > bytes.len() - 8 { fail BadModel { why: "$path: the header runs past the end of the file" } }
+    let base = 8 + size
+    try { parse_tensors(path, bytes[8..base], base, bytes.len())? } catch {
+        std.json.Bad { .. } => fail BadModel { why: "$path: the safetensors header is not valid JSON" },
+        BadModel { why } => fail BadModel { why },
+    }
+}
+
+priv fn parse_tensors(path: str, header: [u8], base: u64, end: u64) -> Vec<Tensor> fails { BadModel, std.json.Bad } {
+    let out: Vec<Tensor> = []
+    let root = std.json.Cursor.new(header)
+    while root.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == "__metadata__" { continue }
+        let kind = f.value.field("dtype")?.as_str()?
+        let .Some(dtype) = dtype_of(kind) else {
+            fail BadModel { why: "$path: tensor $name has type $kind; F32, F16, BF16 and U8 are supported" }
+        }
+        let shape: Vec<u64> = []
+        let count: u64 = 1
+        let dims = f.value.field("shape")?
+        while dims.next_elem()? is .Some(d) {
+            let n = d.as_u64()?
+            shape.push(n)
+            count = count.checked_mul(n) ?? fail BadModel { why: "$path: tensor $name is impossibly large" }
+        }
+        let span = f.value.field("data_offsets")?
+        let from = span.index(0)?.as_u64()?
+        let to = span.index(1)?.as_u64()?
+        let bytes = count.checked_mul(dtype.size()) ?? fail BadModel { why: "$path: tensor $name is impossibly large" }
+        if from > to || to > end - base || to - from != bytes {
+            fail BadModel { why: "$path: tensor $name does not fit the file" }
+        }
+        out.push(Tensor { name, dtype, shape, from: base + from, to: base + to })
+    }
+    out
+}
+
+/// Unmaps `map`. False if the system would not, which leaves the pages mapped until the program ends.
+priv fn close_map(move map: std.ReadMap) -> bool {
+    try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => return false }
+    true
+}
+
+pub fn TensorFile.open(path: str) -> TensorFile needs { std.sys.Fs } fails { std.sys.IoError, BadModel } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    match try parse_header(path, map.view_of()) {
+        .Ok(tensors) => TensorFile { map, tensors },
+        .Err(e) => {
+            let _ = close_map(move map)
+            fail e
+        },
+    }
+}
+
+pub fn TensorFile.close(move f: TensorFile) {
+    let TensorFile { map, .. } = move f
+    let _ = close_map(move map)
+}
+
+/// Asks the system to read the whole file ahead of use, without waiting for it. False if it
+/// declines; the pages are then read when they are used.
+pub fn TensorFile.prefetch(f: TensorFile) -> bool {
+    try { f.map.advise(.WillNeed)? } catch { std.os.Errno { .. } => return false }
+    true
+}
+
+pub fn TensorFile.bytes(f: TensorFile, t: Tensor) -> [u8] { f.map.view_of()[t.from..t.to] }
+
+/// The file's length on disk.
+pub fn TensorFile.size(f: TensorFile) -> u64 { f.map.view_of().len() }
+
+pub fn TensorFile.find(f: TensorFile, name: str) -> Option<view Tensor> {
+    for i in 0..f.tensors.len() {
+        if f.tensors[i].name == name { return f.tensors.get_view(i) }
+    }
+    .None
+}
+
+/// The tensor `name` as numbers, whichever way it is stored, or `.None` when the file lacks it.
+pub fn TensorFile.matrix(f: TensorFile, name: str) -> Option<Matrix> fails { BadModel } {
+    let .Some(t) = f.find(name) else { return .None }
+    let data = f.bytes(t)
+    if t.dtype is .U8 { return .Some(compressed(f, name, t.shape, data)?) }
+    let format: Format = match t.dtype {
+        .F32 => .F32,
+        .F16 => .F16,
+        _ => .BF16,
+    }
+    let (rows, cols) = dims(name, t.shape)?
+    .Some(Matrix { format, data, rows, cols, absmax: data[0..0], code: data[0..0], unpacked: .F32 })
+}
+
+/// Like `matrix`, for a tensor the model cannot run without.
+pub fn TensorFile.need(f: TensorFile, name: str) -> Matrix fails { BadModel } {
+    let .Some(m) = f.matrix(name)? else { fail BadModel { why: "the checkpoint has no tensor named $name" } }
+    m
+}
+
+priv fn dims(name: str, shape: [u64]) -> (u64, u64) fails { BadModel } {
+    if shape.len() == 1 { return (1, shape[0]) }
+    if shape.len() == 2 { return (shape[0], shape[1]) }
+    fail BadModel { why: "tensor $name has ${shape.len()} dimensions; 1 and 2 are supported" }
+}
+
+priv fn compressed(f: TensorFile, name: str, stored: [u64], data: [u8]) -> Matrix fails { BadModel } {
+    if f.find("$name.8bit.absmax") is .Some(absmax) {
+        let .Some(code) = f.find("$name.8bit.code") else { fail BadModel { why: "$name has no 8-bit code table" } }
+        let (rows, cols) = dims(name, stored)?
+        let m = Matrix { format: .Code8, data, rows, cols, absmax: f.bytes(absmax), code: f.bytes(code), unpacked: .F16 }
+        // AirLLM unpacks 8-bit layers to fp16 whatever the checkpoint held.
+        return checked(name, m, 1, BYTE_BLOCK, 256)?
+    }
+    let .Some(absmax) = f.find("$name.4bit.absmax") else {
+        fail BadModel { why: "tensor $name is stored as bytes, with no 4-bit or 8-bit block scales" }
+    }
+    let .Some(code) = f.find("$name.4bit.quant_map") else { fail BadModel { why: "$name has no 4-bit code table" } }
+    let .Some(meta) = f.find("$name.4bit.quant_state.bitsandbytes__nf4") else {
+        fail BadModel { why: "$name is 4-bit but not NF4" }
+    }
+    let (rows, cols, unpacked) = try { nf4_meta(f.bytes(meta))? } catch {
+        std.json.Bad { .. } => fail BadModel { why: "$name has unreadable 4-bit metadata" },
+    }
+    checked(name, Matrix { format: .Nf4, data, rows, cols, absmax: f.bytes(absmax), code: f.bytes(code), unpacked }, 2, NF4_BLOCK, 16)?
+}
+
+/// Refuses a compressed tensor whose parts do not cover its shape, so reading it cannot run off the end.
+priv fn checked(name: str, m: Matrix, per_byte: u64, block: u64, codes: u64) -> Matrix fails { BadModel } {
+    let n = m.rows * m.cols
+    if m.data.len() * per_byte < n || m.absmax.len() / 4 < blocks_of(n, block) || m.code.len() != codes * 4 {
+        fail BadModel { why: "compressed tensor $name is incomplete" }
+    }
+    m
+}
+
+/// The shape and original type that 4-bit metadata records.
+priv fn nf4_meta(meta: [u8]) -> (u64, u64, Dtype) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(meta)
+    let shape = c.field("shape")?
+    let kind = c.str_or("dtype", "float32")?
+    let unpacked: Dtype = if kind == "bfloat16" { .BF16 } else if kind == "float16" { .F16 } else { .F32 }
+    (shape.index(0)?.as_u64()?, shape.index(1)?.as_u64()?, unpacked)
+}
+
+/// One tensor to write: its place in the header and its bytes.
+pub struct Part {
+    pub name: str
+    pub dtype: Dtype
+    pub shape: Vec<u64>
+    pub size: u64
+}
+
+/// The header safetensors itself would write for `parts`: widest type first, then by name, padded
+/// to 8 bytes. Sorts `parts` into the order their data must follow.
+pub fn header_for(mut parts: Vec<Part>) -> std.bytes.Bytes {
+    parts.sort_by { a, b => if a.dtype == b.dtype { a.name.cmp(b.name) } else { rank(a.dtype).cmp(rank(b.dtype)) } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let at: u64 = 0
+    for p in parts {
+        w.key(p.name)
+        w.begin_object()
+        w.key("dtype")
+        w.str(p.dtype.name())
+        w.key("shape")
+        w.begin_array()
+        for d in p.shape { w.u64(d) }
+        w.end_array()
+        w.key("data_offsets")
+        w.begin_array()
+        w.u64(at)
+        w.u64(at + p.size)
+        w.end_array()
+        w.end_object()
+        at += p.size
+    }
+    w.end_object()
+    let text = std.json.Writer.finish_bytes(move w)
+    while text.len() % 8 != 0 { text.push_byte(' ') }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    out.push_u64_le(text.len())
+    out.push_bytes(text)
+    out
+}
+
+priv fn rank(d: Dtype) -> u64 {
+    match d {
+        .F32 => 0,
+        .BF16 => 1,
+        .F16 => 2,
+        .U8 => 3,
+    }
+}

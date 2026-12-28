@@ -1,0 +1,6 @@
+Package {
+    name: "airllm"
+    version: "0.1.0"
+    entry: "airllm.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+}
